@@ -1,14 +1,34 @@
 # 🎵 osu! Ranked Farm Maps Downloader (Linux & External Drive)
 
+[![CI](https://github.com/AtelierMizumi/osu-farm-downloader/actions/workflows/ci.yml/badge.svg)](https://github.com/AtelierMizumi/osu-farm-downloader/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-pink.svg)](https://opensource.org/licenses/MIT)
 [![Platform: Linux](https://img.shields.io/badge/Platform-Linux-blue.svg)](https://archlinux.org/)
 [![GUI: PySide6](https://img.shields.io/badge/GUI-PySide6%20(Qt6)-41cd52.svg)](https://wiki.qt.io/Qt_for_Python)
 [![Profile: Cao Mi Le](https://img.shields.io/badge/Profile-Cao%20Mi%20Le%20(%2312k)-ff66aa.svg)](https://osu.ppy.sh/users/10910765)
-[![Release: v1.2.0](https://img.shields.io/badge/Release-v1.2.0-brightgreen.svg)](https://github.com/AtelierMizumi/osu-farm-downloader/releases)
+[![Release: v1.3.0](https://img.shields.io/badge/Release-v1.3.0-brightgreen.svg)](https://github.com/AtelierMizumi/osu-farm-downloader/releases)
 
 Công cụ tìm kiếm, lọc và tải beatmap **mở rộng toàn diện (Open Catalog Discovery)** từ nhiều nguồn Mirror siêu tốc (`osu.direct`, `Catboy/Mino`, `Sayobot`, `Beatconnect`, `Nerinyan`).
 
 Hỗ trợ **Desktop GUI (PySide6)** hiện đại lẫn **Terminal CLI**, tối ưu hóa riêng cho người dùng **Linux** và **osu! stable lưu trên ổ cứng ngoài**, đồng thời tùy chỉnh chính xác theo trình độ profile **`Cao Mi Le`** (Rank #12k Global / #155 Việt Nam, ~9,100 PP).
+
+---
+
+## 🌟 Cải tiến trong v1.3.0: Offline Cache, Strain Graph & Auto Collection (tuỳ chọn)
+
+### 1. ⚡ Cache Offline (SQLite) — Tìm kiếm tức thì dưới 0.1s
+- Mỗi lần quét online, toàn bộ metadata beatmap (kèm 3 biến thể mod NM/DT/HR: Star Rating, AR, BPM, Farm Score) được lưu vào `~/.cache/osu-farm-downloader/beatmaps.db`.
+- Bật ô **"⚡ Tìm trong Cache Offline"** trong GUI (hoặc `osu-dl --offline`) để lọc/tìm kiếm **không cần mạng**, kết quả trả về chỉ sau vài **miligiây**.
+- Cache hiển thị số liệu (số sets/diffs đã nạp, thời điểm nạp gần nhất) ngay trên giao diện.
+
+### 2. 📊 Biểu đồ Strain Preview (Aim vs Speed)
+- Click chọn bất kỳ dòng nào trong bảng → GUI tự tải file `.osu` của difficulty farm nhất, parse hit objects và vẽ **biểu đồ strain ước lượng**: đường hồng = **Aim** (quãng nhảy), đường xanh = **Speed** (mật độ note).
+- Nhìn ra nhịp độ, đoạn căng và độ dài bài trước khi quyết định tải (dữ liệu ước lượng, không phải thuật toán pp chính xác).
+
+### 3. 📁 Tạo Collection trong osu! (tuỳ chọn — mặc định tắt)
+- Tính năng **chỉ chạy khi bạn chủ động bật**: tick ô **"📁 Tự động tạo Collection trong osu!"** trong GUI hoặc dùng `--collection` / `--collection-name` trên CLI.
+- Khi bật: sau khi tải xong một đợt map, tool tạo/cập nhật một Collection trong file `collection.db` của osu! stable (đặt ở thư mục gốc osu!, cạnh thư mục `Songs`), ví dụ **`Farm 7.0* - Cao Mi Le`** — giúp vào game là thấy ngay danh sách bài vừa farm.
+- MD5 hash của từng difficulty được trích trực tiếp từ file `.osz` vừa tải.
+- **An toàn dữ liệu:** luôn tạo backup `collection.db.bak` trước khi ghi, ghi atomic (temp + rename), giữ nguyên version header của game, và **cảnh báo nếu osu! đang chạy** (osu! sẽ ghi đè collection.db khi thoát — hãy thoát game trước khi tải).
 
 ---
 
@@ -77,6 +97,12 @@ osu-dl --depth 30 --sort plays --count 40
 
 # Tìm kiếm map theo từ khóa tự do (ví dụ: anime, camellia, hololive):
 osu-dl -q "hololive" --min-sr 6.5 --max-sr 7.5 --count 20
+
+# Tìm kiếm tức thì trong Cache Offline (không cần mạng, đã nạp từ lần quét trước):
+osu-dl --offline --count 25
+
+# Tải kèm Auto Collection (tuỳ chọn) với tên tùy chỉnh:
+osu-dl --collection-name "Farm DT - Cao Mi Le"
 
 # Tải gói DT Farm (tải 6 luồng siêu tốc):
 osu-dl --dt --count 25 --threads 6

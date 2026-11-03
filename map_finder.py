@@ -157,7 +157,8 @@ def find_ranked_farm_maps(
     keyword=None,
     scan_depth=15,
     already_installed_ids=None,
-    progress_callback=None
+    progress_callback=None,
+    cache_enabled=True
 ):
     """
     Khám phá và lọc beatmaps trên TOÀN BỘ kho beatmap osu! mà không giới hạn theo bất kỳ mapper hay artist nào.
@@ -210,6 +211,15 @@ def find_ranked_farm_maps(
                     batch_results.extend(res)
 
         total_scanned_sets += len(batch_results)
+
+        # Ghi metadata vào offline cache (SQLite) để lần sau tìm kiếm tức thì không cần mạng.
+        # Lỗi cache không được làm hỏng quá trình quét online.
+        if cache_enabled and batch_results:
+            try:
+                import beatmap_cache
+                beatmap_cache.upsert_sets(batch_results)
+            except Exception:
+                pass
 
         for s in batch_results:
             sid = s.get("SetID")

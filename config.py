@@ -61,7 +61,10 @@ def load_config():
         "preferred_mirror": "auto",
         "default_status": "ranked",
         "concurrent_downloads": 4,
-        "timeout": 15
+        "timeout": 15,
+        "cache_enabled": True,
+        "auto_collection": False,
+        "collection_template": "Farm {sr}* - {username}"
     }
 
     if os.path.exists(CONFIG_FILE):

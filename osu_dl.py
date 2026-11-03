@@ -5,8 +5,8 @@
 osu! Mirror Beatmap Downloader & Open Farm Filter
 Dành riêng cho Linux & osu! stable trên ổ cứng ngoài
 Tối ưu cho người chơi: Cao Mi Le (Rank #12k, 9.1k PP, SR 6.5* - 7.7*)
-Phiên bản 1.2.0: Quét toàn diện kho Beatmap mở, Loại bỏ gò bó mapper/artist,
-Lọc thông minh dựa trên Pass Rate, CS, AR, và Tải song song đa luồng.
+Phiên bản 1.3.0: Auto Collection tuỳ chọn (collection.db), Offline Cache (SQLite)
+và Strain Graph preview trong GUI.
 """
 
 import os
@@ -22,6 +22,8 @@ import config
 import profile_service
 import map_finder
 import mirror_downloader
+import collection_db
+import beatmap_cache
 
 # Màu sắc ANSI cho terminal
 C_RESET = "\033[0m"
@@ -41,7 +43,7 @@ def print_banner():
 | | | \\___ \\| | | | | |\\/| || || |_) | |_) | | | | |_) |
 | |_| |___) | |_| | | |  | || ||  _ <|  _ <| |_| |  _ < 
  \\___/|____/ \\___/  |_|  |_|___|_| \\_\\_| \\_\\\\___/|_| \\_\\
-    {C_YELLOW}osu! Open Ranked Farm Maps Downloader (Linux & External Drive) v1.2.0{C_RESET}
+    {C_YELLOW}osu! Open Ranked Farm Maps Downloader (Linux & External Drive) v1.3.0{C_RESET}
 """
     print(banner)
 
@@ -64,7 +66,47 @@ def print_profile_card(prof, songs_path, installed_count):
     print(f" {C_BOLD}📦 Số map đã có sẵn:{C_RESET} {C_GREEN}{installed_count:,} sets{C_RESET} (sẽ tự động bỏ qua khi tải)")
     print(border)
 
-def download_selected_maps_parallel(maps, songs_path, max_workers=4, preferred_mirror="auto", no_video=True):
+def build_collection_name(cfg, max_sr):
+    """Dựng tên collection từ template trong config (placeholder {sr}, {username})."""
+    template = cfg.get("collection_template", "Farm {sr}* - {username}")
+    try:
+        return template.format(sr=f"{float(max_sr):.1f}", username=cfg.get("player_username", "osu!player"))
+    except Exception:
+        return f"Farm {max_sr:.1f}* - osu!player"
+
+def get_collection_name_for(cfg, max_sr):
+    """Trả về tên Collection nếu người dùng đã bật Auto Collection trong config, ngược lại None."""
+    if not cfg.get("auto_collection", False):
+        return None
+    return build_collection_name(cfg, max_sr)
+
+def apply_collection(maps_results, songs_path, collection_name):
+    """Sau khi tải xong: cập nhật collection.db của osu! (chỉ khi có tên Collection)."""
+    ok_paths = [path for (m, ok, msg, path) in maps_results if ok and path and os.path.isfile(path)]
+
+    if not (collection_name and ok_paths):
+        return
+
+    db_path = collection_db.get_collection_db_path(songs_path)
+    if not db_path:
+        print(f"{C_RED}[Collection] Không xác định được thư mục gốc osu! (từ {songs_path}). Bỏ qua.{C_RESET}")
+        return
+
+    if collection_db.is_osu_running():
+        print(f"{C_YELLOW}[Collection] CẢNH BÁO: osu! đang chạy — osu! sẽ GHI ĐÈ collection.db khi thoát!{C_RESET}")
+        print(f"{C_YELLOW}             Hãy thoát game trước khi tool cập nhật collection để không mất dữ liệu.{C_RESET}")
+    try:
+        stats = collection_db.add_sets_to_collection(db_path, collection_name, ok_paths)
+        print(f"{C_GREEN}[Collection] Đã cập nhật '{collection_name}': +{stats['added']} diffs "
+              f"(tổng {stats['total']} maps) vào {db_path}{C_RESET}")
+        if stats["osz_fail"] > 0:
+            print(f"{C_YELLOW}[Collection] {stats['osz_fail']} file .osz không đọc được hash (bỏ qua).{C_RESET}")
+        print(f"{C_YELLOW}[Collection] Khởi động lại osu! để thấy Collection mới trong game.{C_RESET}")
+    except Exception as e:
+        print(f"{C_RED}[Collection] Lỗi cập nhật collection.db: {e}{C_RESET}")
+
+def download_selected_maps_parallel(maps, songs_path, max_workers=4, preferred_mirror="auto", no_video=True,
+                                    collection_name=None, confirm=True):
     if not maps:
         print(f"{C_YELLOW}Không có map nào cần tải.{C_RESET}")
         return
@@ -80,7 +122,12 @@ def download_selected_maps_parallel(maps, songs_path, max_workers=4, preferred_m
         print(f"     Diffs: {C_GREEN}{diffs_preview}{C_RESET} | Điểm: {C_YELLOW}{m['farm_score']}/100{C_RESET} | {C_MAGENTA}{tags_str}{C_RESET}")
     print("-" * 75)
 
-    ans = input(f"\n{C_BOLD}Xác nhận tải {len(maps)} mapsets (Song song {max_workers} luồng) vào {songs_path}? (Y/n): {C_RESET}").strip().lower()
+    ans = "y"
+    if confirm:
+        try:
+            ans = input(f"\n{C_BOLD}Xác nhận tải {len(maps)} mapsets (Song song {max_workers} luồng) vào {songs_path}? (Y/n): {C_RESET}").strip().lower()
+        except EOFError:
+            ans = "n"
     if ans and ans != 'y':
         print(f"{C_YELLOW}Đã hủy quá trình tải.{C_RESET}")
         return
@@ -111,6 +158,10 @@ def download_selected_maps_parallel(maps, songs_path, max_workers=4, preferred_m
     if fail > 0:
         print(f" • Thất bại: {C_RED}{fail} maps{C_RESET}")
     print(f" • Thư mục: {C_WHITE}{songs_path}{C_RESET}")
+
+    # Sau tải: cập nhật Collection trong osu! (nếu người dùng đã bật)
+    apply_collection(results, songs_path, collection_name=collection_name)
+
     print(f"\n{C_BOLD}{C_YELLOW}💡 HƯỚNG DẪN DÀNH CHO OSU! STABLE TRÊN LINUX:{C_RESET}")
     print(f" 1. Mở osu! stable trên Linux.")
     print(f" 2. Vào màn hình chọn bài hát (Solo / Song Select).")
@@ -156,9 +207,10 @@ def interactive_menu():
         print(f" {C_WHITE}[5]{C_RESET} Tùy chọn khoảng Star Rating, Tình trạng map & Tiêu chí sắp xếp")
         print(f" {C_BLUE}[6]{C_RESET} Cài đặt nâng cao (Luồng tải: {max_threads} | Quét sâu: {scan_depth} trang | Mirror: {pref_mirror})")
         print(f" {C_WHITE}[7]{C_RESET} Mở giao diện đồ họa Desktop GUI")
+        print(f" {C_BOLD}{C_WHITE}[8]{C_RESET} ⚡ Tìm kiếm trong Cache Offline (SQLite, không cần mạng)")
         print(f" {C_RED}[0]{C_RESET} Thoát")
 
-        choice = input(f"\n{C_BOLD}Nhập lựa chọn của bạn (0-7): {C_RESET}").strip()
+        choice = input(f"\n{C_BOLD}Nhập lựa chọn của bạn (0-8): {C_RESET}").strip()
 
         if choice == "0":
             print("Tạm biệt! Chúc bạn farm PP vui vẻ!")
@@ -168,6 +220,33 @@ def interactive_menu():
             import gui
             gui.main()
             break
+
+        elif choice == "8":
+            cache_stats = beatmap_cache.get_stats()
+            if cache_stats["sets"] == 0:
+                print(f"{C_YELLOW}Cache Offline còn trống! Hãy quét online (lựa chọn 1-5) một lần để nạp dữ liệu vào cache.{C_RESET}")
+                continue
+            last_seen = time.strftime("%d/%m/%Y %H:%M", time.localtime(cache_stats["last_seen"])) if cache_stats["last_seen"] else "—"
+            print(f"\n{C_CYAN}Cache Offline: {cache_stats['sets']:,} sets / {cache_stats['diffs']:,} diffs (nạp gần nhất: {last_seen}){C_RESET}")
+            mod_map = {"1": "NM", "2": "DT", "3": "HR"}
+            mod_c = input("Chế độ (1=Nomod/HD, 2=DT, 3=HR, mặc định 1): ").strip()
+            mod = mod_map.get(mod_c, "NM")
+            sr_rec = {"NM": nm_rec, "DT": dt_rec, "HR": hr_rec}[mod]
+            amount_str = input(f"Số lượng map muốn tải (mặc định 25): ").strip()
+            amount = int(amount_str) if amount_str.isdigit() else 25
+            kw = input("Từ khoá lọc (để trống = tất cả): ").strip() or None
+
+            t0 = time.time()
+            maps = beatmap_cache.search_cached(
+                min_sr=sr_rec["min_sr"], max_sr=sr_rec["max_sr"], mod=mod,
+                status_filter="ranked", sort_by="farm_score", keyword=kw,
+                limit=amount, already_installed_ids=installed_ids,
+            )
+            print(f"{C_GREEN}Tìm thấy {len(maps)} maps trong cache sau {(time.time() - t0) * 1000:.0f} ms (offline).{C_RESET}")
+            if maps:
+                download_selected_maps_parallel(maps, songs_path, max_workers=max_threads, preferred_mirror=pref_mirror, no_video=True,
+                                                collection_name=get_collection_name_for(cfg, sr_rec["max_sr"]))
+                installed_ids = config.get_installed_beatmap_ids(songs_path)
 
         elif choice == "1":
             amount_str = input(f"Nhập số lượng map muốn tải (mặc định 30): ").strip()
@@ -184,7 +263,8 @@ def interactive_menu():
                 progress_callback=lambda c, t, msg: sys.stdout.write(f"\r{msg} ({c}/{t})")
             )
             print()
-            download_selected_maps_parallel(maps, songs_path, max_workers=max_threads, preferred_mirror=pref_mirror, no_video=True)
+            download_selected_maps_parallel(maps, songs_path, max_workers=max_threads, preferred_mirror=pref_mirror, no_video=True,
+                                            collection_name=get_collection_name_for(cfg, nm_rec["max_sr"]))
             installed_ids = config.get_installed_beatmap_ids(songs_path)
 
         elif choice == "2":
@@ -203,7 +283,8 @@ def interactive_menu():
                 progress_callback=lambda c, t, msg: sys.stdout.write(f"\r{msg} ({c}/{t})")
             )
             print()
-            download_selected_maps_parallel(maps, songs_path, max_workers=max_threads, preferred_mirror=pref_mirror, no_video=True)
+            download_selected_maps_parallel(maps, songs_path, max_workers=max_threads, preferred_mirror=pref_mirror, no_video=True,
+                                            collection_name=get_collection_name_for(cfg, dt_rec["max_sr"]))
             installed_ids = config.get_installed_beatmap_ids(songs_path)
 
         elif choice == "3":
@@ -222,7 +303,8 @@ def interactive_menu():
                 progress_callback=lambda c, t, msg: sys.stdout.write(f"\r{msg} ({c}/{t})")
             )
             print()
-            download_selected_maps_parallel(maps, songs_path, max_workers=max_threads, preferred_mirror=pref_mirror, no_video=True)
+            download_selected_maps_parallel(maps, songs_path, max_workers=max_threads, preferred_mirror=pref_mirror, no_video=True,
+                                            collection_name=get_collection_name_for(cfg, hr_rec["max_sr"]))
             installed_ids = config.get_installed_beatmap_ids(songs_path)
 
         elif choice == "4":
@@ -240,7 +322,8 @@ def interactive_menu():
                 progress_callback=lambda c, t, msg: sys.stdout.write(f"\r{msg} ({c}/{t})")
             )
             print()
-            download_selected_maps_parallel(maps, songs_path, max_workers=max_threads, preferred_mirror=pref_mirror, no_video=True)
+            download_selected_maps_parallel(maps, songs_path, max_workers=max_threads, preferred_mirror=pref_mirror, no_video=True,
+                                            collection_name=get_collection_name_for(cfg, nm_rec["max_sr"] + 0.5))
             installed_ids = config.get_installed_beatmap_ids(songs_path)
 
         elif choice == "5":
@@ -284,7 +367,8 @@ def interactive_menu():
                 progress_callback=lambda c, t, msg: sys.stdout.write(f"\r{msg} ({c}/{t})")
             )
             print()
-            download_selected_maps_parallel(maps, songs_path, max_workers=max_threads, preferred_mirror=pref_mirror, no_video=True)
+            download_selected_maps_parallel(maps, songs_path, max_workers=max_threads, preferred_mirror=pref_mirror, no_video=True,
+                                            collection_name=get_collection_name_for(cfg, max_sr))
             installed_ids = config.get_installed_beatmap_ids(songs_path)
 
         elif choice == "6":
@@ -297,6 +381,16 @@ def interactive_menu():
             new_depth = input(f"Nhập độ sâu quét danh mục (10-50 trang, hiện tại: {scan_depth}): ").strip()
             if new_depth.isdigit() and 5 <= int(new_depth) <= 50:
                 scan_depth = int(new_depth)
+
+            print(f"\n{C_BOLD}AUTO COLLECTION OSU! (TUỲ CHỌN - MẶC ĐỊNH TẮT):{C_RESET}")
+            print(f" Khi bật: sau khi tải, tool sẽ tạo/cập nhật Collection trong collection.db của osu!")
+            print(f" (Chỉ ghi khi osu! đã đóng để tránh bị game ghi đè ngược lại.)")
+            auto_col = input(f"Bật Auto Collection? (y/N): ").strip().lower()
+            cfg["auto_collection"] = (auto_col == "y")
+            if cfg["auto_collection"]:
+                tpl = input(f"Tên Collection - dùng {{sr}} và {{username}} (hiện tại: {cfg.get('collection_template', 'Farm {sr}* - {username}')}): ").strip()
+                if tpl:
+                    cfg["collection_template"] = tpl
 
             config.save_config(cfg)
             print(f"{C_GREEN}Đã lưu cài đặt!{C_RESET}")
@@ -318,6 +412,10 @@ def main():
     parser.add_argument("--hr", action="store_true", help="Chế độ tải gói HR Farm")
     parser.add_argument("--songs-path", type=str, default=None, help="Đường dẫn thư mục Songs của osu!")
     parser.add_argument("--video", action="store_true", help="Tải kèm video (mặc định: no-video)")
+    parser.add_argument("--offline", action="store_true", help="Tìm kiếm trong Cache Offline (SQLite) thay vì quét mạng")
+    parser.add_argument("--no-cache", action="store_true", help="Không ghi metadata quét được vào Cache Offline")
+    parser.add_argument("--collection", action="store_true", help="Tự cập nhật Collection trong collection.db của osu! sau khi tải (tuỳ chọn, mặc định tắt)")
+    parser.add_argument("--collection-name", type=str, default=None, help="Tên Collection tùy chỉnh (bao hàm --collection; mặc định theo template trong config)")
     parser.add_argument("--non-interactive", action="store_true", help="Chạy tự động không qua menu tương tác")
 
     args = parser.parse_args()
@@ -358,19 +456,40 @@ def main():
         max_sr = max_sr or prof["recommended"]["nomod_hd"]["max_sr"]
 
     print(f"{C_CYAN}Đang quét kho map mở ({min_sr}* – {max_sr}* | Trạng thái: {args.status} | Sắp xếp: {args.sort})...{C_RESET}")
-    maps = map_finder.find_ranked_farm_maps(
-        min_sr=min_sr,
-        max_sr=max_sr,
-        limit=args.count,
-        mod=mod,
-        status_filter=args.status,
-        sort_by=args.sort,
-        keyword=args.query,
-        scan_depth=args.depth,
-        already_installed_ids=installed,
-        progress_callback=lambda c, t, msg: sys.stdout.write(f"\r{msg} ({c}/{t})")
-    )
+
+    if args.offline:
+        cache_stats = beatmap_cache.get_stats()
+        if cache_stats["sets"] == 0:
+            print(f"{C_RED}Cache Offline còn trống! Chạy quét online một lần (--offline bỏ qua) để nạp cache.{C_RESET}")
+            sys.exit(1)
+        t0 = time.time()
+        maps = beatmap_cache.search_cached(
+            min_sr=min_sr, max_sr=max_sr, mod=mod,
+            status_filter=args.status, sort_by=args.sort, keyword=args.query or None,
+            limit=args.count, already_installed_ids=installed,
+        )
+        print(f"{C_GREEN}Tìm thấy {len(maps)} maps trong cache sau {(time.time() - t0) * 1000:.0f} ms (offline, "
+              f"{cache_stats['sets']:,} sets đã nạp).{C_RESET}")
+    else:
+        maps = map_finder.find_ranked_farm_maps(
+            min_sr=min_sr,
+            max_sr=max_sr,
+            limit=args.count,
+            mod=mod,
+            status_filter=args.status,
+            sort_by=args.sort,
+            keyword=args.query,
+            scan_depth=args.depth,
+            already_installed_ids=installed,
+            cache_enabled=not args.no_cache,
+            progress_callback=lambda c, t, msg: sys.stdout.write(f"\r{msg} ({c}/{t})")
+        )
     print()
+
+    # Collection chỉ chạy khi người dùng chủ động bật (--collection hoặc --collection-name)
+    collection_name = None
+    if args.collection or args.collection_name:
+        collection_name = args.collection_name or build_collection_name(cfg, max_sr)
 
     no_video = not args.video
     download_selected_maps_parallel(
@@ -378,7 +497,9 @@ def main():
         songs_path,
         max_workers=args.threads,
         preferred_mirror=args.mirror,
-        no_video=no_video
+        no_video=no_video,
+        collection_name=collection_name,
+        confirm=not args.non_interactive
     )
 
 if __name__ == "__main__":

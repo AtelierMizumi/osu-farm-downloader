@@ -3,8 +3,8 @@
 
 """
 osu! Farm Map Downloader - Modern Linux GUI (PySide6)
-Phiên bản 1.2.0: Quét toàn diện kho Beatmap mở (Open Catalog Traversal),
-Loại bỏ gò bó theo mapper/artist, Lọc thông minh theo Pass Rate, CS, AR, và Đa luồng song song.
+Phiên bản 1.3.0: Auto Collection tuỳ chọn (collection.db), Offline Cache (SQLite)
+và Biểu đồ Strain (Aim vs Speed) preview.
 """
 
 import os
@@ -24,6 +24,9 @@ import config
 import profile_service
 import map_finder
 import mirror_downloader
+import collection_db
+import beatmap_cache
+import strain_graph
 
 # ----------------- Stylesheet (Dark Modern osu! Theme) -----------------
 DARK_STYLE = """
@@ -165,7 +168,7 @@ class SearchWorker(QThread):
     finished_signal = Signal(list)
     error_signal = Signal(str)
 
-    def __init__(self, min_sr, max_sr, limit, mod, status_filter, sort_by, keyword, scan_depth, installed_ids):
+    def __init__(self, min_sr, max_sr, limit, mod, status_filter, sort_by, keyword, scan_depth, installed_ids, use_cache=False):
         super().__init__()
         self.min_sr = min_sr
         self.max_sr = max_sr
@@ -176,21 +179,35 @@ class SearchWorker(QThread):
         self.keyword = keyword
         self.scan_depth = scan_depth
         self.installed_ids = installed_ids
+        self.use_cache = use_cache
 
     def run(self):
         try:
-            maps = map_finder.find_ranked_farm_maps(
-                min_sr=self.min_sr,
-                max_sr=self.max_sr,
-                limit=self.limit,
-                mod=self.mod,
-                status_filter=self.status_filter,
-                sort_by=self.sort_by,
-                keyword=self.keyword,
-                scan_depth=self.scan_depth,
-                already_installed_ids=self.installed_ids,
-                progress_callback=lambda c, t, msg: self.progress_signal.emit(c, t, msg)
-            )
+            if self.use_cache:
+                maps = beatmap_cache.search_cached(
+                    min_sr=self.min_sr,
+                    max_sr=self.max_sr,
+                    mod=self.mod,
+                    status_filter=self.status_filter,
+                    sort_by=self.sort_by,
+                    keyword=self.keyword,
+                    limit=self.limit,
+                    already_installed_ids=self.installed_ids
+                )
+            else:
+                maps = map_finder.find_ranked_farm_maps(
+                    min_sr=self.min_sr,
+                    max_sr=self.max_sr,
+                    limit=self.limit,
+                    mod=self.mod,
+                    status_filter=self.status_filter,
+                    sort_by=self.sort_by,
+                    keyword=self.keyword,
+                    scan_depth=self.scan_depth,
+                    already_installed_ids=self.installed_ids,
+                    cache_enabled=self.cfg.get("cache_enabled", True),
+                    progress_callback=lambda c, t, msg: self.progress_signal.emit(c, t, msg)
+                )
             self.finished_signal.emit(maps)
         except Exception as e:
             self.error_signal.emit(str(e))
@@ -198,7 +215,7 @@ class SearchWorker(QThread):
 class ParallelDownloadWorker(QThread):
     row_progress_signal = Signal(int, str, int)
     overall_progress_signal = Signal(int, int, float, float)
-    all_finished_signal = Signal(int, int, float, float)
+    all_finished_signal = Signal(int, int, float, float, list)
 
     def __init__(self, selected_items, songs_path, max_workers=4, preferred_mirror="auto", no_video=True):
         super().__init__()
@@ -218,6 +235,7 @@ class ParallelDownloadWorker(QThread):
         success = 0
         fail = 0
         total_bytes = 0
+        results = []
 
         start_time = time.time()
         active_speeds = {}
@@ -225,7 +243,7 @@ class ParallelDownloadWorker(QThread):
         def single_task(item):
             row_idx, m = item
             if self.is_cancelled:
-                return row_idx, False, "Đã hủy", 0
+                return row_idx, m, False, "Đã hủy", 0, ""
 
             self.row_progress_signal.emit(row_idx, "Đang kết nối...", 5)
 
@@ -249,15 +267,16 @@ class ParallelDownloadWorker(QThread):
                 del active_speeds[row_idx]
 
             size = os.path.getsize(path) if ok and path and os.path.exists(path) else 0
-            return row_idx, ok, msg, size
+            return row_idx, m, ok, msg, size, path
 
         with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
             futures = [executor.submit(single_task, it) for it in self.selected_items]
             for fut in futures:
                 if self.is_cancelled:
                     break
-                row_idx, ok, msg, size = fut.result()
+                row_idx, m, ok, msg, size, path = fut.result()
                 completed += 1
+                results.append({"map": m, "ok": ok, "path": path})
                 if ok:
                     success += 1
                     total_bytes += size
@@ -272,14 +291,135 @@ class ParallelDownloadWorker(QThread):
 
         elapsed = max(time.time() - start_time, 0.1)
         total_mb = total_bytes / (1024 * 1024)
-        self.all_finished_signal.emit(success, fail, total_mb, elapsed)
+        self.all_finished_signal.emit(success, fail, total_mb, elapsed, results)
+
+# ----------------- Collection / Strain Workers -----------------
+class CollectionWorker(QThread):
+    done_signal = Signal(int, int, bool, str)
+
+    def __init__(self, db_path, collection_name, osz_paths):
+        super().__init__()
+        self.db_path = db_path
+        self.collection_name = collection_name
+        self.osz_paths = osz_paths
+
+    def run(self):
+        try:
+            stats = collection_db.add_sets_to_collection(self.db_path, self.collection_name, self.osz_paths)
+            osu_running = collection_db.is_osu_running()
+            self.done_signal.emit(stats["added"], stats["total"], osu_running, "")
+        except Exception as e:
+            self.done_signal.emit(0, 0, False, str(e))
+
+class StrainWorker(QThread):
+    finished_signal = Signal(int, int, dict)
+    error_signal = Signal(int, int, str)
+
+    def __init__(self, set_id, beatmap_id):
+        super().__init__()
+        self.set_id = set_id
+        self.beatmap_id = beatmap_id
+
+    def run(self):
+        try:
+            data = strain_graph.get_strain_data(self.beatmap_id)
+            self.finished_signal.emit(self.set_id, self.beatmap_id, data)
+        except Exception as e:
+            self.error_signal.emit(self.set_id, self.beatmap_id, str(e))
+
+# ----------------- Strain Chart Widget (Aim vs Speed) -----------------
+class StrainChartWidget(QtWidgets.QWidget):
+    AIM_COLOR = QtGui.QColor(255, 102, 170, 150)     # osu! pink
+    SPEED_COLOR = QtGui.QColor(52, 152, 219, 150)    # blue
+
+    def __init__(self):
+        super().__init__()
+        self.setMinimumHeight(150)
+        self.data = None          # strain data dict
+        self.status_text = "Chọn một dòng trong bảng để xem biểu đồ strain của difficulty cao nhất (farm nhất)."
+        self.status_is_error = False
+
+    def set_status(self, text, is_error=False):
+        self.status_text = text
+        self.status_is_error = is_error
+        self.data = None
+        self.update()
+
+    def set_data(self, data):
+        self.data = data
+        self.status_text = ""
+        self.status_is_error = False
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.Antialiasing)
+        w, h = self.width(), self.height()
+        painter.fillRect(0, 0, w, h, QtGui.QColor("#1b1725"))
+        painter.setPen(QtGui.QPen(QtGui.QColor("#332d42"), 1))
+        painter.drawRoundedRect(0, 0, w - 1, h - 1, 6, 6)
+
+        if not self.data or not self.data.get("aim"):
+            painter.setPen(QtGui.QColor("#b3a6d4" if not self.status_is_error else "#e74c3c"))
+            painter.drawText(self.rect(), Qt.AlignCenter, self.status_text)
+            painter.end()
+            return
+
+        pad_l, pad_r, pad_t, pad_b = 36, 10, 12, 22
+        plot_w = w - pad_l - pad_r
+        plot_h = h - pad_t - pad_b
+        aim = self.data["aim"]
+        speed = self.data["speed"]
+        n = len(aim)
+        duration = max(self.data.get("duration_s", 0.0), 0.1)
+
+        # Grid + trục Y (0 / 0.5 / 1)
+        painter.setPen(QtGui.QPen(QtGui.QColor("#2b2539"), 1))
+        for frac in (0.0, 0.5, 1.0):
+            y = pad_t + plot_h * (1 - frac)
+            painter.drawLine(pad_l, int(y), w - pad_r, int(y))
+        painter.setPen(QtGui.QColor("#7a6f96"))
+        painter.drawText(4, int(pad_t + plot_h * (1 - 1.0)) + 4, "1.0")
+        painter.drawText(4, int(pad_t + plot_h * (1 - 0.5)) + 4, "0.5")
+        painter.drawText(4, int(pad_t + plot_h) + 4, "0")
+
+        def draw_series(values, color):
+            path = QtGui.QPainterPath()
+            for i, v in enumerate(values):
+                x = pad_l + plot_w * (i / max(n - 1, 1))
+                y = pad_t + plot_h * (1 - min(max(v, 0.0), 1.0))
+                if i == 0:
+                    path.moveTo(x, y)
+                else:
+                    path.lineTo(x, y)
+            fill = QtGui.QPainterPath(path)
+            fill.lineTo(pad_l + plot_w, pad_t + plot_h)
+            fill.lineTo(pad_l, pad_t + plot_h)
+            fill.closeSubpath()
+            painter.fillPath(fill, color)
+            painter.setPen(QtGui.QPen(color, 2))
+            painter.drawPath(path)
+
+        draw_series(speed, self.SPEED_COLOR)
+        draw_series(aim, self.AIM_COLOR)
+
+        # Trục X (giây) + legend
+        painter.setPen(QtGui.QColor("#7a6f96"))
+        painter.drawText(pad_l, h - 6, "0s")
+        painter.drawText(w - pad_r - 30, h - 6, f"{duration:.0f}s")
+        painter.setPen(self.AIM_COLOR)
+        painter.drawText(w - 150, 16, "■ Aim")
+        painter.setPen(self.SPEED_COLOR)
+        painter.drawText(w - 105, 16, "■ Speed")
+
+        painter.end()
 
 # ----------------- Main GUI Window -----------------
 class MainWindow(QtWidgets.QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("osu! Ranked Farm Maps Downloader (Linux & External Drive) v1.2.0")
-        self.resize(1200, 820)
+        self.setWindowTitle("osu! Ranked Farm Maps Downloader (Linux & External Drive) v1.3.0")
+        self.resize(1200, 900)
         self.setStyleSheet(DARK_STYLE)
 
         self.cfg = config.load_config()
@@ -289,6 +429,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.current_maps = []
         self.download_worker = None
         self.search_worker = None
+        self.collection_worker = None
+        self.strain_worker = None
+        self.preview_key = None  # (set_id, beatmap_id) đang xem strain
+        self.pending_download_summary = None
 
         # Audio Preview Player
         self.media_player = QMediaPlayer()
@@ -298,6 +442,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.playing_set_id = None
 
         self.init_ui()
+
+        self.table.itemSelectionChanged.connect(self.on_row_selected)
 
     def init_ui(self):
         main_widget = QtWidgets.QWidget()
@@ -392,11 +538,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.spin_max_sr.setValue(nm["max_sr"])
         filter_layout.addWidget(self.spin_max_sr, 0, 5)
 
-        # Search Button (Spans 3 rows)
+        # Search Button (Spans 4 rows)
         self.btn_search = QtWidgets.QPushButton("🚀 QUÉT KHO MAP TOÀN DIỆN")
         self.btn_search.setObjectName("PrimaryBtn")
         self.btn_search.clicked.connect(self.start_search)
-        filter_layout.addWidget(self.btn_search, 0, 6, 3, 1)
+        filter_layout.addWidget(self.btn_search, 0, 6, 4, 1)
 
         # Row 1: Tình trạng map & Tiêu chí sắp xếp & Số lượng
         filter_layout.addWidget(QtWidgets.QLabel("Tình trạng map:"), 1, 0)
@@ -438,6 +584,19 @@ class MainWindow(QtWidgets.QMainWindow):
         self.spin_threads.setValue(self.cfg.get("concurrent_downloads", 4))
         filter_layout.addWidget(self.spin_threads, 2, 5)
 
+        # Row 3: Tìm kiếm trong Offline Cache
+        self.chk_cache = QtWidgets.QCheckBox("⚡ Tìm trong Cache Offline (không cần mạng, kết quả tức thì)")
+        self.chk_cache.setChecked(self.cfg.get("cache_enabled", True))
+        cache_stats = beatmap_cache.get_stats()
+        if cache_stats["sets"] > 0:
+            last_seen = time.strftime("%d/%m/%Y %H:%M", time.localtime(cache_stats["last_seen"])) if cache_stats["last_seen"] else "—"
+            self.chk_cache.setText(
+                f"⚡ Tìm trong Cache Offline — {cache_stats['sets']:,} sets / {cache_stats['diffs']:,} diffs (nạp gần nhất: {last_seen})"
+            )
+        else:
+            self.chk_cache.setText("⚡ Tìm trong Cache Offline (cache trống — hãy quét online 1 lần để nạp dữ liệu)")
+        filter_layout.addWidget(self.chk_cache, 3, 0, 1, 6)
+
         main_layout.addWidget(filter_box)
 
         # 4. Beatmap Candidates Table
@@ -466,6 +625,30 @@ class MainWindow(QtWidgets.QMainWindow):
         self.table.itemDoubleClicked.connect(self.on_table_double_clicked)
         main_layout.addWidget(self.table)
 
+        # 4.5 Strain Graph Preview Panel (Aim vs Speed)
+        preview_box = QtWidgets.QGroupBox("📊 Biểu đồ Strain Preview (Aim vs Speed) — chọn 1 dòng để phân tích")
+        preview_layout = QtWidgets.QHBoxLayout(preview_box)
+        preview_layout.setContentsMargins(10, 12, 10, 10)
+
+        self.strain_chart = StrainChartWidget()
+        preview_layout.addWidget(self.strain_chart, 5)
+
+        diff_info_col = QtWidgets.QVBoxLayout()
+        self.lbl_preview_diff = QtWidgets.QLabel("Difficulty: —")
+        self.lbl_preview_diff.setStyleSheet("font-weight: bold; color: #2ecc71;")
+        self.lbl_preview_info = QtWidgets.QLabel("SR: — | CS: — | AR: — | BPM: — | Length: —\nNotes: —")
+        self.lbl_preview_info.setStyleSheet("color: #d1c7e6;")
+        self.lbl_preview_source = QtWidgets.QLabel("Dữ liệu: file .osu tải từ mirror (ưu tiên difficulty farm nhất)")
+        self.lbl_preview_source.setStyleSheet("color: #7a6f96; font-size: 11px;")
+        self.lbl_preview_source.setWordWrap(True)
+        diff_info_col.addWidget(self.lbl_preview_diff)
+        diff_info_col.addWidget(self.lbl_preview_info)
+        diff_info_col.addStretch()
+        diff_info_col.addWidget(self.lbl_preview_source)
+        preview_layout.addLayout(diff_info_col, 2)
+
+        main_layout.addWidget(preview_box)
+
         # 5. Download & Parallel Progress Bar Panel
         bottom_box = QtWidgets.QFrame()
         bottom_box.setStyleSheet("background-color: #211d2e; border-radius: 8px; padding: 10px;")
@@ -486,11 +669,35 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_download.clicked.connect(self.start_parallel_download)
         self.btn_download.setEnabled(False)
 
+        collection_col = QtWidgets.QVBoxLayout()
+        self.chk_collection = QtWidgets.QCheckBox("📁 Tự động tạo Collection trong osu!")
+        self.chk_collection.setChecked(False)  # Opt-in: chỉ ghi collection.db khi người dùng chủ động bật
+        self.chk_collection.setToolTip(
+            "Sau khi tải xong, tạo/cập nhật Collection trong collection.db của osu! "
+            "(thư mục gốc osu!, cạnh thư mục Songs).\n"
+            "File cũ luôn được backup thành collection.db.bak trước khi ghi.\n"
+            "Lưu ý: chỉ ghi đúng khi osu! đang ĐÓNG, vì osu! ghi đè collection.db khi thoát."
+        )
+        default_collection_name = self.cfg.get("collection_template", "Farm {sr}* - {username}").format(
+            sr=f"{self.spin_max_sr.value():.1f}", username=self.profile["username"]
+        )
+        self.collection_name_edit = QtWidgets.QLineEdit(default_collection_name)
+        self.collection_name_edit.setPlaceholderText("Tên Collection sẽ tạo/cập nhật trong collection.db của osu!")
+        self.collection_name_edit.setStyleSheet("font-size: 12px; padding: 3px 8px;")
+        self.chk_collection.toggled.connect(self.on_collection_option_changed)
+        self.spin_max_sr.valueChanged.connect(self.on_collection_option_changed)
+        self.collection_name_manual = False
+        self.collection_name_edit.textEdited.connect(lambda: setattr(self, "collection_name_manual", True))
+        collection_col.addWidget(self.chk_collection)
+        collection_col.addWidget(self.collection_name_edit)
+
         self.lbl_status = QtWidgets.QLabel("Chưa có tác vụ nào đang chạy.")
         self.lbl_status.setStyleSheet("color: #b3a6d4;")
+        self.lbl_status.setWordWrap(True)
 
         action_layout.addWidget(self.btn_download, 2)
-        action_layout.addWidget(self.lbl_status, 4)
+        action_layout.addLayout(collection_col, 2)
+        action_layout.addWidget(self.lbl_status, 3)
 
         bottom_layout.addLayout(pbar_layout)
         bottom_layout.addLayout(action_layout)
@@ -524,8 +731,10 @@ class MainWindow(QtWidgets.QMainWindow):
             self.lbl_installed.setText(f"📦 Đã có: <b>{len(self.installed_ids):,} maps</b> (Tự động bỏ qua)")
 
     def start_search(self):
+        use_cache = self.chk_cache.isChecked()
+
         songs_dir = self.path_edit.text().strip()
-        if not os.path.isdir(songs_dir):
+        if not use_cache and not os.path.isdir(songs_dir):
             QtWidgets.QMessageBox.warning(
                 self, "Lỗi đường dẫn", "Thư mục Songs không hợp lệ hoặc không tồn tại trên máy tính/ổ cứng!"
             )
@@ -534,8 +743,6 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_search.setEnabled(False)
         self.btn_download.setEnabled(False)
         self.progress_bar.setValue(0)
-        self.lbl_speed.setText("Đang quét kho beatmap...")
-        self.lbl_status.setText("Đang duyệt song song qua các trang danh mục osu!...")
 
         min_sr = self.spin_min_sr.value()
         max_sr = self.spin_max_sr.value()
@@ -551,8 +758,15 @@ class MainWindow(QtWidgets.QMainWindow):
         elif self.mode_combo.currentIndex() == 2:
             mod = "HR"
 
-        self.installed_ids = config.get_installed_beatmap_ids(songs_dir)
-        self.lbl_installed.setText(f"📦 Đã có: <b>{len(self.installed_ids):,} maps</b> (Tự động bỏ qua)")
+        if use_cache:
+            self.lbl_speed.setText("Đang tìm trong Cache Offline...")
+            self.lbl_status.setText("Truy vấn SQLite cục bộ — kết quả tức thì, không cần mạng.")
+        else:
+            self.progress_bar.setValue(0)
+            self.lbl_speed.setText("Đang quét kho beatmap...")
+            self.lbl_status.setText("Đang duyệt song song qua các trang danh mục osu!...")
+            self.installed_ids = config.get_installed_beatmap_ids(songs_dir)
+            self.lbl_installed.setText(f"📦 Đã có: <b>{len(self.installed_ids):,} maps</b> (Tự động bỏ qua)")
 
         self.search_worker = SearchWorker(
             min_sr=min_sr,
@@ -563,8 +777,10 @@ class MainWindow(QtWidgets.QMainWindow):
             sort_by=sort_key,
             keyword=keyword,
             scan_depth=scan_depth,
-            installed_ids=self.installed_ids
+            installed_ids=self.installed_ids,
+            use_cache=use_cache
         )
+        self.search_worker.cfg = self.cfg
         self.search_worker.progress_signal.connect(self.on_search_progress)
         self.search_worker.finished_signal.connect(self.on_search_finished)
         self.search_worker.error_signal.connect(self.on_search_error)
@@ -579,15 +795,33 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_search.setEnabled(True)
         self.current_maps = maps
         self.progress_bar.setValue(100)
-        self.lbl_speed.setText(f"Tìm thấy {len(maps)} maps!")
-        self.lbl_status.setText(f"Đã hoàn thành quét. Hãy chọn các map bạn muốn tải.")
+
+        if self.chk_cache.isChecked():
+            self.lbl_speed.setText(f"Cache: {len(maps)} maps!")
+            self.lbl_status.setText("Kết quả từ Cache Offline. Nếu thiếu map, hãy quét online để nạp thêm dữ liệu.")
+        else:
+            self.lbl_speed.setText(f"Tìm thấy {len(maps)} maps!")
+            self.lbl_status.setText(f"Đã hoàn thành quét. Hãy chọn các map bạn muốn tải.")
+
         self.populate_table(maps)
+        self.refresh_cache_stats_label()
 
         if maps:
             self.btn_download.setEnabled(True)
         else:
             QtWidgets.QMessageBox.information(
-                self, "Thông báo", "Không tìm thấy map mới nào thỏa mãn khoảng SR hoặc các map đều đã có sẵn trong ổ cứng! Bạn hãy thử tăng 'Quét sâu (trang)' hoặc mở rộng khoảng Star Rating."
+                self, "Thông báo",
+                ("Cache Offline chưa có dữ liệu phù hợp! Hãy bỏ tick 'Cache Offline' và quét online 1 lần."
+                 if self.chk_cache.isChecked() else
+                 "Không tìm thấy map mới nào thỏa mãn khoảng SR hoặc các map đều đã có sẵn trong ổ cứng! Bạn hãy thử tăng 'Quét sâu (trang)' hoặc mở rộng khoảng Star Rating.")
+            )
+
+    def refresh_cache_stats_label(self):
+        cache_stats = beatmap_cache.get_stats()
+        if cache_stats["sets"] > 0:
+            last_seen = time.strftime("%d/%m/%Y %H:%M", time.localtime(cache_stats["last_seen"])) if cache_stats["last_seen"] else "—"
+            self.chk_cache.setText(
+                f"⚡ Tìm trong Cache Offline — {cache_stats['sets']:,} sets / {cache_stats['diffs']:,} diffs (nạp gần nhất: {last_seen})"
             )
 
     def on_search_error(self, err_msg):
@@ -690,6 +924,58 @@ class MainWindow(QtWidgets.QMainWindow):
         self.lbl_now_playing.setStyleSheet("color: #b3a6d4; font-size: 12px; margin-right: 8px;")
         self.btn_stop_audio.setEnabled(False)
 
+    def on_row_selected(self):
+        row = self.table.currentRow()
+        if not (0 <= row < len(self.current_maps)):
+            return
+        m = self.current_maps[row]
+        valid_diffs = m.get("valid_diffs") or []
+        if not valid_diffs:
+            return
+
+        best_diff = max(valid_diffs, key=lambda d: d["farm_score"])
+        self.lbl_preview_diff.setText(f"Difficulty: {best_diff.get('name') or 'Main'} ({best_diff['sr']}*)")
+        self.lbl_preview_info.setText(
+            f"SR: {best_diff['sr']}* | CS: {best_diff.get('cs', '—')} | AR: {best_diff.get('ar', '—')} | "
+            f"BPM: {best_diff.get('bpm', '—')} | Length: {best_diff.get('hit_length', '—')}s\n"
+            f"Farm Score: {best_diff['farm_score']}/100 | Plays: {best_diff.get('playcount', 0):,}"
+        )
+
+        key = (m["id"], best_diff["id"])
+        if key == self.preview_key:
+            return
+        self.preview_key = key
+        self.strain_chart.set_status(f"Đang tải & phân tích file .osu của '{best_diff.get('name') or 'Main'}' (beatmap {best_diff['id']})...")
+
+        self.strain_worker = StrainWorker(m["id"], best_diff["id"])
+        self.strain_worker.finished_signal.connect(self.on_strain_finished)
+        self.strain_worker.error_signal.connect(self.on_strain_error)
+        self.strain_worker.start()
+
+    def on_strain_finished(self, set_id, beatmap_id, data):
+        if self.preview_key != (set_id, beatmap_id):
+            return
+        self.strain_chart.set_data(data)
+        self.lbl_preview_source.setText(
+            f"Ước lượng từ file .osu (beatmap {beatmap_id}) — {data.get('notes', 0):,} notes, "
+            f"dài {data.get('duration_s', 0):.0f}s. Aim: quãng nhảy | Speed: mật độ note."
+        )
+
+    def on_strain_error(self, set_id, beatmap_id, err_msg):
+        if self.preview_key != (set_id, beatmap_id):
+            return
+        self.strain_chart.set_status(f"Không phân tích được strain: {err_msg}", is_error=True)
+
+    def on_collection_option_changed(self):
+        if not (hasattr(self, "collection_name_edit") and self.collection_name_edit):
+            return
+        if not self.collection_name_manual:
+            self.collection_name_edit.setText(
+                self.cfg.get("collection_template", "Farm {sr}* - {username}").format(
+                    sr=f"{self.spin_max_sr.value():.1f}", username=self.profile["username"]
+                )
+            )
+
     def start_parallel_download(self):
         selected_items = []
         for r in range(self.table.rowCount()):
@@ -714,6 +1000,11 @@ class MainWindow(QtWidgets.QMainWindow):
 
         max_workers = self.spin_threads.value()
         pref_mirror = self.cfg.get("preferred_mirror", "auto")
+
+        # Lưu tuỳ chọn Collection (chỉ có hiệu lực khi người dùng chủ động bật)
+        self.cfg["auto_collection"] = self.chk_collection.isChecked()
+        self.cfg["collection_template"] = self.collection_name_edit.text().strip() or self.cfg.get("collection_template", "Farm {sr}* - {username}")
+        config.save_config(self.cfg)
 
         self.lbl_speed.setText(f"Khởi động {max_workers} luồng tải song song...")
 
@@ -746,7 +1037,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.lbl_speed.setText(f"Tải {completed}/{total} maps ({speed_mb:.1f} MB/s)")
         self.lbl_status.setText(f"Đang tải song song đa luồng... Đã tải {total_mb:.1f} MB")
 
-    def on_download_all_finished(self, success, fail, total_mb, elapsed):
+    def on_download_all_finished(self, success, fail, total_mb, elapsed, results):
         self.btn_search.setEnabled(True)
         self.btn_download.setEnabled(True)
         self.progress_bar.setValue(100)
@@ -756,10 +1047,56 @@ class MainWindow(QtWidgets.QMainWindow):
         self.installed_ids = config.get_installed_beatmap_ids(self.path_edit.text().strip())
         self.lbl_installed.setText(f"📦 Đã có: <b>{len(self.installed_ids):,} maps</b> (Tự động bỏ qua)")
 
+        ok_paths = [r["path"] for r in results if r["ok"] and r["path"]]
+        self.pending_download_summary = {
+            "success": success, "fail": fail, "total_mb": total_mb, "elapsed": elapsed
+        }
+
+        # Cập nhật Collection trong collection.db của osu! (chỉ khi người dùng đã bật tuỳ chọn)
+        if self.chk_collection.isChecked() and ok_paths:
+            db_path = collection_db.get_collection_db_path(self.path_edit.text().strip())
+            if db_path:
+                collection_name = self.collection_name_edit.text().strip() or "Farm Maps"
+                self.lbl_status.setText(f"Đang cập nhật Collection '{collection_name}' vào collection.db...")
+                self.collection_worker = CollectionWorker(db_path, collection_name, ok_paths)
+                self.collection_worker.done_signal.connect(self.on_collection_done)
+                self.collection_worker.start()
+            else:
+                self.lbl_status.setText("Không xác định được đường dẫn collection.db (thư mục Songs không hợp lệ).")
+                self.show_download_finished_message(success, fail, total_mb, elapsed, None)
+        else:
+            self.show_download_finished_message(success, fail, total_mb, elapsed, None)
+
+    def on_collection_done(self, added, total, osu_running, error):
+        collection_name = self.collection_name_edit.text().strip() or "Farm Maps"
+        summary = self.pending_download_summary or {"success": 0, "fail": 0, "total_mb": 0.0, "elapsed": 0.0}
+        if error:
+            self.lbl_status.setText(f"Lỗi cập nhật Collection: {error}")
+            collection_info = f"⚠️ <b>Lỗi cập nhật Collection:</b> {error}"
+        else:
+            self.lbl_status.setText(f"Collection '{collection_name}': +{added} diffs (tổng {total} maps).")
+            collection_info = (
+                f"📁 <b>Collection osu! đã cập nhật:</b> '{collection_name}' (+{added} diffs, tổng {total} maps)<br>"
+                f"Khởi động lại osu! để thấy Collection mới trong game.<br>"
+            )
+            if osu_running:
+                collection_info += (
+                    "<font color='#e74c3c'><b>⚠️ osu! đang chạy!</b> osu! sẽ ghi đè collection.db khi thoát — "
+                    "hãy thoát game NGAY BÂY GIỜ trước khi game tự lưu, rồi chạy lại tính năng Collection, "
+                    "hoặc chấp nhận mất cập nhật lần này.</font><br>"
+                )
+
+        self.show_download_finished_message(
+            summary["success"], summary["fail"], summary["total_mb"], summary["elapsed"], collection_info
+        )
+
+    def show_download_finished_message(self, success, fail, total_mb, elapsed, extra_info=None):
+        extra = f"{extra_info}<br>" if extra_info else ""
         msg = (
             f"<b>Đã tải thành công {success} beatmapsets!</b> ({total_mb:.1f} MB trong {elapsed:.1f}s)<br>"
             f"{f'Thất bại: {fail} maps<br>' if fail > 0 else ''}"
-            f"Vị trí lưu: <code>{self.path_edit.text().strip()}</code><br><br>"
+            f"Vị trí lưu: <code>{self.path_edit.text().strip()}</code><br>"
+            f"{extra}"
             f"<b>🎮 HƯỚNG DẪN OSU! STABLE TRÊN LINUX:</b><br>"
             f"1. Mở osu! stable trên Linux.<br>"
             f"2. Vào màn hình chọn bài hát (Song Select).<br>"

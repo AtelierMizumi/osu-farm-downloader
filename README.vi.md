@@ -19,7 +19,7 @@ Hỗ trợ **Desktop GUI (PySide6)** hiện đại lẫn **Terminal CLI**, tối
 
 ### 1. ⚡ Cache Offline (SQLite) — Tìm kiếm tức thì dưới 0.1s
 - Mỗi lần quét online, toàn bộ metadata beatmap (kèm 3 biến thể mod NM/DT/HR: Star Rating, AR, BPM, Farm Score) được lưu vào `~/.cache/osu-farm-downloader/beatmaps.db`.
-- Bật ô **"⚡ Tìm trong Cache Offline"** trong GUI (hoặc `osu-dl --offline`) để lọc/tìm kiếm **không cần mạng**, kết quả trả về chỉ sau vài **miligiây**.
+- Bật ô **"⚡ Tìm trong Cache Offline"** trong GUI (hoặc `python osu_dl.py --offline`) để lọc/tìm kiếm **không cần mạng**, kết quả trả về chỉ sau vài **miligiây**.
 - Cache hiển thị số liệu (số sets/diffs đã nạp, thời điểm nạp gần nhất) ngay trên giao diện.
 
 ### 2. 📊 Biểu đồ Strain Preview (Aim vs Speed)
@@ -75,9 +75,9 @@ Thay vì giới hạn gò bó vào một vài mapper/artist cũ kỹ (khiến vi
 
 ## 🖥 Giao diện Desktop GUI (PySide6)
 
-Khởi chạy bằng lệnh:
+Cài thư viện một lần bằng `pip install -r requirements.txt` (nên dùng venv), rồi chạy:
 ```bash
-osu-dl-gui
+python gui.py
 ```
 Giao diện bao gồm:
 * **Thẻ Người chơi:** Profile `Cao Mi Le` (Rank #12k, 9.1k PP, 98.32% Acc) & Star Rating gợi ý.
@@ -92,28 +92,28 @@ Giao diện bao gồm:
 
 ```bash
 # Quét mở toàn bộ kho map đề xuất theo trình độ (6.5* - 7.6* Nomod/HD), tải song song 4 luồng:
-osu-dl --count 30 --threads 4
+python osu_dl.py --count 30 --threads 4
 
 # Quét sâu 30 trang (3,000 maps) tìm các bài có lượt chơi cao nhất:
-osu-dl --depth 30 --sort plays --count 40
+python osu_dl.py --depth 30 --sort plays --count 40
 
 # Tìm kiếm map theo từ khóa tự do (ví dụ: anime, camellia, hololive):
-osu-dl -q "hololive" --min-sr 6.5 --max-sr 7.5 --count 20
+python osu_dl.py -q "hololive" --min-sr 6.5 --max-sr 7.5 --count 20
 
 # Tìm kiếm tức thì trong Cache Offline (không cần mạng, đã nạp từ lần quét trước):
-osu-dl --offline --count 25
+python osu_dl.py --offline --count 25
 
 # Tải kèm Auto Collection (tuỳ chọn) với tên tùy chỉnh:
-osu-dl --collection-name "Farm DT - Cao Mi Le"
+python osu_dl.py --collection-name "Farm DT - Cao Mi Le"
 
 # Tải gói DT Farm (tải 6 luồng siêu tốc):
-osu-dl --dt --count 25 --threads 6
+python osu_dl.py --dt --count 25 --threads 6
 
 # Lọc map Loved có Star Rating từ 6.8* đến 7.6*:
-osu-dl --status loved --min-sr 6.8 --max-sr 7.6 --count 20
+python osu_dl.py --status loved --min-sr 6.8 --max-sr 7.6 --count 20
 
 # Mở giao diện Desktop GUI:
-osu-dl --gui
+python osu_dl.py --gui
 ```
 
 ---
